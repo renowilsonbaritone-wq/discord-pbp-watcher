@@ -1,0 +1,20 @@
+services:
+  - type: worker
+    name: discord-pbp-watcher
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: WEBHOOK_URL
+        value: https://api2.cursor.sh/automations/webhook/bff8fc3e-a7c0-51f3-b0da-67979e2d9686
+      - key: WATCH_CHANNEL_IDS
+        value: "1585395240007630928"
+      - key: IGNORE_USERNAMES
+        value: insanities6783
+      - key: GUILD_ID
+        value: "1130151460361998386"
