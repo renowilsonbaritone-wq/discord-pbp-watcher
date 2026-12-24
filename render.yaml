@@ -13,7 +13,17 @@ services:
       - key: WEBHOOK_URL
         value: https://api2.cursor.sh/automations/webhook/bff8fc3e-a7c0-51f3-b0da-67979e2d9686
       - key: WATCH_CHANNEL_IDS
-        value: "1585395240007630928"
+        value: "1492204859871723570"
+      - key: WATCH_CATEGORY_NAMES
+        value: Simple Adventures
+      - key: WATCH_CATEGORY_IDS
+        value: ""
+      - key: MENTION_USERNAMES
+        value: insanities6783
+      - key: MENTION_USER_IDS
+        value: ""
+      - key: MENTION_INCLUDE_BOT
+        value: "true"
       - key: IGNORE_USERNAMES
         value: insanities6783
       - key: GUILD_ID
