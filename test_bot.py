@@ -488,5 +488,379 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
 
 
+class SeqRNG:
+    """Deterministic RNG that yields a fixed sequence of faces."""
+
+    def __init__(self, values):
+        self.values = list(values)
+
+    def randint(self, a, b):
+        if not self.values:
+            raise AssertionError("RNG sequence exhausted")
+        value = self.values.pop(0)
+        if not (a <= value <= b):
+            raise AssertionError(f"face {value} outside {a}-{b}")
+        return value
+
+
+class NarrativeParseTests(unittest.TestCase):
+    def parse(self, content):
+        return bot.parse_narrative_command(content)
+
+    def test_bang_narr_tiers(self):
+        self.assertEqual(self.parse("!narr 2 1"), (2, 1))
+        self.assertEqual(self.parse("!narr 5 5"), (5, 5))
+        self.assertEqual(self.parse("  !NARR  1   4 "), (1, 4))
+
+    def test_bang_narr_dn_cn(self):
+        self.assertEqual(self.parse("!narr d2 - c1"), (2, 1))
+        self.assertEqual(self.parse("!narr d2-c1"), (2, 1))
+        self.assertEqual(self.parse("!narr d 2 - c 1"), (2, 1))
+
+    def test_slash_r_narr(self):
+        self.assertEqual(self.parse("/r narr d2 - c1"), (2, 1))
+        self.assertEqual(self.parse("/r narr d2-c1"), (2, 1))
+        self.assertEqual(self.parse("/R NARR  d3  -  c4"), (3, 4))
+
+    def test_bare_dn_cn_any_spacing(self):
+        self.assertEqual(self.parse("d2-c1"), (2, 1))
+        self.assertEqual(self.parse("d2 - c1"), (2, 1))
+        self.assertEqual(self.parse("d 2 - c 1"), (2, 1))
+        self.assertEqual(self.parse("D2-C1"), (2, 1))
+        self.assertEqual(self.parse("  d4-c5  "), (4, 5))
+
+    def test_not_a_command(self):
+        self.assertIsNone(self.parse("I open the door."))
+        self.assertIsNone(self.parse("I rolled d2-c1 yesterday"))
+        self.assertIsNone(self.parse("please !narr 2 1"))
+        self.assertIsNone(self.parse(""))
+
+    def test_bad_input_asks_for_hint(self):
+        for content in (
+            "!narr",
+            "!narr 2",
+            "!narr 0 1",
+            "!narr 6 1",
+            "!narr 2 9",
+            "!narr d0 - c1",
+            "!narr d2 - c6",
+            "/r narr",
+            "/r narr d2",
+            "d0-c1",
+            "d6-c1",
+            "d2-c0",
+            "d2-c9",
+            "!narr foo bar",
+        ):
+            parsed = self.parse(content)
+            self.assertEqual(parsed, "hint", content)
+
+    def test_tier_to_die_size(self):
+        self.assertEqual(bot.tier_to_size(1), 4)
+        self.assertEqual(bot.tier_to_size(2), 6)
+        self.assertEqual(bot.tier_to_size(3), 8)
+        self.assertEqual(bot.tier_to_size(4), 10)
+        self.assertEqual(bot.tier_to_size(5), 12)
+        with self.assertRaises(ValueError):
+            bot.tier_to_size(0)
+        with self.assertRaises(ValueError):
+            bot.tier_to_size(6)
+
+
+class ExplodingDiceTests(unittest.TestCase):
+    def test_no_explosion(self):
+        self.assertEqual(bot.roll_exploding(6, SeqRNG([5])), [5])
+
+    def test_single_explosion(self):
+        self.assertEqual(bot.roll_exploding(6, SeqRNG([6, 2])), [6, 2])
+
+    def test_repeated_explosions(self):
+        self.assertEqual(bot.roll_exploding(4, SeqRNG([4, 4, 4, 1])), [4, 4, 4, 1])
+
+    def test_format_explosion_work(self):
+        self.assertEqual(bot.format_die_faces([5]), "5")
+        self.assertEqual(bot.format_die_faces([6, 6, 2]), "6 💥 + 6 💥 + 2 = 14")
+
+    def test_seeded_random_stays_in_range(self):
+        rng = __import__("random").Random(12345)
+        faces = bot.roll_exploding(8, rng)
+        self.assertTrue(faces)
+        self.assertTrue(all(1 <= f <= 8 for f in faces))
+        self.assertTrue(all(f == 8 for f in faces[:-1]))
+        self.assertNotEqual(faces[-1], 8)
+
+
+class NarrativeOutcomeTests(unittest.TestCase):
+    def test_positive_destiny_points(self):
+        roll = bot.resolve_narrative_roll(6, 4, SeqRNG([5, 2]))
+        self.assertEqual(roll.destiny_rolls, [5])
+        self.assertEqual(roll.calamity_rolls, [2])
+        self.assertEqual(roll.destiny_total, 5)
+        self.assertEqual(roll.calamity_total, 2)
+        self.assertEqual(roll.result, 3)
+        self.assertEqual(roll.outcome, "destiny")
+        self.assertEqual(roll.destiny_points, 3)
+        self.assertEqual(roll.calamity_points, 0)
+
+    def test_negative_calamity_points(self):
+        roll = bot.resolve_narrative_roll(4, 8, SeqRNG([1, 6]))
+        self.assertEqual(roll.result, -5)
+        self.assertEqual(roll.outcome, "calamity")
+        self.assertEqual(roll.destiny_points, 0)
+        self.assertEqual(roll.calamity_points, 5)
+
+    def test_tie(self):
+        roll = bot.resolve_narrative_roll(4, 4, SeqRNG([3, 3]))
+        self.assertEqual(roll.result, 0)
+        self.assertEqual(roll.outcome, "tie")
+        self.assertEqual(roll.destiny_points, 0)
+        self.assertEqual(roll.calamity_points, 0)
+
+    def test_exploding_changes_outcome(self):
+        roll = bot.resolve_narrative_roll(6, 6, SeqRNG([6, 2, 4]))
+        self.assertEqual(roll.destiny_rolls, [6, 2])
+        self.assertEqual(roll.destiny_total, 8)
+        self.assertEqual(roll.result, 4)
+        self.assertEqual(roll.outcome, "destiny")
+
+    def test_format_positive_line(self):
+        roll = bot.resolve_narrative_roll(6, 4, SeqRNG([5, 2]))
+        text = bot.format_narrative_result(
+            roller_mention="<@42>",
+            display_name="Mira",
+            roll=roll,
+        )
+        self.assertIn("🎲 <@42>", text)
+        self.assertIn("Mira", text)
+        self.assertIn("Destiny d6: **5**", text)
+        self.assertIn("Calamity d4: **2**", text)
+        self.assertIn("+3 Destiny points", text)
+
+    def test_format_calamity_shows_positive_count(self):
+        roll = bot.resolve_narrative_roll(4, 8, SeqRNG([1, 6]))
+        text = bot.format_narrative_result("<@42>", "Mira", roll)
+        self.assertIn("5 Calamity points", text)
+        self.assertNotIn("-5", text)
+
+    def test_format_explosion_in_output(self):
+        roll = bot.resolve_narrative_roll(6, 4, SeqRNG([6, 6, 2, 1]))
+        text = bot.format_narrative_result("<@42>", "Mira", roll)
+        self.assertIn("6 💥 + 6 💥 + 2 = 14", text)
+
+    def test_step_up_chain_text(self):
+        first = bot.resolve_narrative_roll(4, 4, SeqRNG([3, 3]))
+        second = bot.resolve_narrative_roll(6, 6, SeqRNG([5, 2]))
+        text = bot.format_narrative_result(
+            "<@42>", "Mira", second, chain=[first], stepped_up=True,
+        )
+        self.assertIn("Tie (d4 − d4: 3 − 3)", text)
+        self.assertIn("Stepped up", text)
+        self.assertIn("Destiny d6:", text)
+        self.assertIn("+3 Destiny points", text)
+
+
+class StepUpTests(unittest.TestCase):
+    def test_both_step_up(self):
+        self.assertEqual(bot.step_up_sizes(4, 4), (6, 6))
+        self.assertEqual(bot.step_up_sizes(6, 4), (8, 6))
+        self.assertEqual(bot.step_up_sizes(8, 10), (10, 12))
+
+    def test_d12_cap(self):
+        self.assertEqual(bot.step_up_sizes(12, 10), (12, 12))
+        self.assertEqual(bot.step_up_sizes(8, 12), (10, 12))
+        self.assertEqual(bot.step_up_sizes(12, 12), (12, 12))
+
+    def test_offer_step_up_unless_both_d12(self):
+        self.assertTrue(bot.can_step_up(4, 4))
+        self.assertTrue(bot.can_step_up(12, 10))
+        self.assertFalse(bot.can_step_up(12, 12))
+
+
+class ButtonPermissionTests(unittest.TestCase):
+    def test_roller_may_press(self):
+        self.assertTrue(bot.can_press_tie_button(42, "mira", 42, {"insanities6783"}))
+
+    def test_dm_ignore_username_may_press(self):
+        self.assertTrue(bot.can_press_tie_button(1, "Insanities6783", 42, {"insanities6783"}))
+
+    def test_other_player_denied(self):
+        self.assertFalse(bot.can_press_tie_button(99, "other", 42, {"insanities6783"}))
+
+    def test_denial_message(self):
+        self.assertIn("only the roller can choose", bot.TIE_BUTTON_DENIED.lower())
+
+
+class CustomIdStateTests(unittest.TestCase):
+    def _state(self, **overrides):
+        first = bot.resolve_narrative_roll(4, 4, SeqRNG([3, 3]))
+        current = bot.resolve_narrative_roll(6, 6, SeqRNG([6, 1, 4]))
+        state = bot.TiePromptState(
+            roller_id=1130151460361998386,
+            destiny_size=6,
+            calamity_size=6,
+            destiny_rolls=current.destiny_rolls,
+            calamity_rolls=current.calamity_rolls,
+            chain=[first],
+        )
+        for key, value in overrides.items():
+            setattr(state, key, value)
+        return state
+
+    def test_round_trip_keep_and_step(self):
+        state = self._state()
+        for action in ("keep", "step"):
+            custom_id = bot.encode_tie_custom_id(action, state)
+            self.assertLessEqual(len(custom_id), 100, custom_id)
+            decoded_action, decoded = bot.decode_tie_custom_id(custom_id)
+            self.assertEqual(decoded_action, action)
+            self.assertEqual(decoded.roller_id, state.roller_id)
+            self.assertEqual(decoded.destiny_size, 6)
+            self.assertEqual(decoded.calamity_size, 6)
+            self.assertEqual(decoded.destiny_rolls, [6, 1])
+            self.assertEqual(decoded.calamity_rolls, [4])
+            self.assertEqual(len(decoded.chain), 1)
+            self.assertEqual(decoded.chain[0].destiny_size, 4)
+            self.assertEqual(decoded.chain[0].destiny_rolls, [3])
+            self.assertEqual(decoded.chain[0].calamity_rolls, [3])
+
+    def test_round_trip_without_chain(self):
+        roll = bot.resolve_narrative_roll(4, 4, SeqRNG([2, 2]))
+        state = bot.TiePromptState(
+            roller_id=42,
+            destiny_size=4,
+            calamity_size=4,
+            destiny_rolls=roll.destiny_rolls,
+            calamity_rolls=roll.calamity_rolls,
+            chain=[],
+        )
+        custom_id = bot.encode_tie_custom_id("keep", state)
+        action, decoded = bot.decode_tie_custom_id(custom_id)
+        self.assertEqual(action, "keep")
+        self.assertEqual(decoded.chain, [])
+        self.assertEqual(decoded.destiny_rolls, [2])
+
+    def test_long_chain_still_fits_and_round_trips_sizes(self):
+        chain = []
+        sizes = [(4, 4), (6, 6), (8, 8), (10, 10)]
+        for ds, cs in sizes:
+            chain.append(bot.resolve_narrative_roll(ds, cs, SeqRNG([ds, 1, cs, 1])))
+        current = bot.resolve_narrative_roll(12, 12, SeqRNG([5, 5]))
+        state = bot.TiePromptState(
+            roller_id=1585441009087815723,
+            destiny_size=12,
+            calamity_size=12,
+            destiny_rolls=current.destiny_rolls,
+            calamity_rolls=current.calamity_rolls,
+            chain=chain,
+        )
+        custom_id = bot.encode_tie_custom_id("step", state)
+        self.assertLessEqual(len(custom_id), 100, custom_id)
+        action, decoded = bot.decode_tie_custom_id(custom_id)
+        self.assertEqual(action, "step")
+        self.assertEqual(decoded.destiny_size, 12)
+        self.assertEqual(
+            [(c.destiny_size, c.calamity_size) for c in decoded.chain],
+            sizes,
+        )
+
+    def test_malformed_custom_id(self):
+        self.assertIsNone(bot.decode_tie_custom_id("nr:keep:nope"))
+        self.assertIsNone(bot.decode_tie_custom_id("other:button"))
+        self.assertIsNone(bot.decode_tie_custom_id(""))
+
+
+class NarrativePayloadTests(unittest.TestCase):
+    def test_destiny_payload(self):
+        roll = bot.resolve_narrative_roll(6, 4, SeqRNG([6, 2, 1]))
+        m = message(author=user(name="alice", display="Alice", uid=7), mid=555)
+        payload = bot.build_narrative_payload(
+            message=m,
+            roll=roll,
+            chain=[],
+            reply_id=777,
+            reply_url=f"https://discord.com/channels/{GUILD}/{DICE_ID}/777",
+        )
+        self.assertEqual(payload["event"], "narrative_roll")
+        self.assertEqual(payload["guild_id"], str(GUILD))
+        self.assertEqual(payload["channel_id"], str(DICE_ID))
+        self.assertEqual(payload["channel_name"], "dice")
+        self.assertEqual(payload["roller_id"], "7")
+        self.assertEqual(payload["roller_username"], "alice")
+        self.assertEqual(payload["roller_display_name"], "Alice")
+        self.assertEqual(payload["destiny_size"], 6)
+        self.assertEqual(payload["calamity_size"], 4)
+        self.assertEqual(payload["destiny_rolls"], [6, 2])
+        self.assertEqual(payload["calamity_rolls"], [1])
+        self.assertEqual(payload["destiny_total"], 8)
+        self.assertEqual(payload["calamity_total"], 1)
+        self.assertEqual(payload["result"], 7)
+        self.assertEqual(payload["outcome"], "destiny")
+        self.assertEqual(payload["step_up_chain"], [])
+        self.assertEqual(payload["message_url"], f"https://discord.com/channels/{GUILD}/{DICE_ID}/777")
+        self.assertEqual(payload["message_id"], "777")
+
+    def test_thread_and_step_up_chain(self):
+        first = bot.resolve_narrative_roll(4, 4, SeqRNG([3, 3]))
+        second = bot.resolve_narrative_roll(6, 6, SeqRNG([2, 5]))
+        th = thread()
+        m = message(channel=th, author=user(name="bob", display="Bob", uid=8), mid=12)
+        payload = bot.build_narrative_payload(
+            message=m,
+            roll=second,
+            chain=[first],
+            reply_id=88,
+            reply_url="https://discord.com/channels/x/y/88",
+        )
+        self.assertTrue(payload["is_thread"])
+        self.assertEqual(payload["thread_id"], str(THREAD_ID))
+        self.assertEqual(payload["thread_name"], "Scene 1: Cold Coin and Warm Fire")
+        self.assertEqual(payload["parent_channel_id"], str(DICE_ID))
+        self.assertEqual(payload["outcome"], "calamity")
+        self.assertEqual(payload["result"], -3)
+        self.assertEqual(len(payload["step_up_chain"]), 1)
+        self.assertEqual(payload["step_up_chain"][0]["destiny_size"], 4)
+        self.assertEqual(payload["step_up_chain"][0]["destiny_rolls"], [3])
+        self.assertEqual(payload["step_up_chain"][0]["result"], 0)
+
+    def test_keep_tie_payload(self):
+        roll = bot.resolve_narrative_roll(4, 4, SeqRNG([3, 3]))
+        payload = bot.build_narrative_payload(
+            message=message(),
+            roll=roll,
+            chain=[],
+            reply_id=1,
+            reply_url="https://discord.com/channels/g/c/1",
+        )
+        self.assertEqual(payload["outcome"], "tie")
+        self.assertEqual(payload["result"], 0)
+
+    def test_bot_messages_still_not_forwarded_as_player_message(self):
+        self.assertFalse(fwd(message(author=user(bot_flag=True), content="🎲 roll")))
+        self.assertEqual(reason(message(author=user(bot_flag=True), content="🎲 roll")), "bot")
+
+
+class DiceConfigTests(unittest.TestCase):
+    def test_enable_dice_defaults_true(self):
+        env = {
+            "DISCORD_BOT_TOKEN": "",
+            "WEBHOOK_SECRET": "",
+            "ENABLE_DICE": "",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            cfg = bot.Config()
+        self.assertTrue(cfg.enable_dice)
+
+    def test_enable_dice_can_be_turned_off(self):
+        with patch.dict(os.environ, {"ENABLE_DICE": "false"}, clear=False):
+            cfg = bot.Config()
+        self.assertFalse(cfg.enable_dice)
+
+    def test_narrative_command_in_unwatched_channel_is_still_a_command(self):
+        # Prefix commands are independent of watch filters.
+        self.assertEqual(bot.parse_narrative_command("!narr 2 1"), (2, 1))
+        general = text_channel(cid=111, name="general")
+        self.assertFalse(fwd(message(channel=general, content="!narr 2 1")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
