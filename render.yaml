@@ -28,3 +28,5 @@ services:
         value: insanities6783
       - key: GUILD_ID
         value: "1130151460361998386"
+      - key: ENABLE_DICE
+        value: "true"
